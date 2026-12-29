@@ -1,6 +1,7 @@
 package argocd
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -70,8 +71,9 @@ func TestCreateArgoSecretUpdate(t *testing.T) {
 					Namespace: "syn",
 				},
 				Data: map[string][]byte{
-					"admin.password":      pwHashBytes,
-					"admin.passwordMtime": []byte(time.Now().Format(time.RFC3339)),
+					"admin.password":            pwHashBytes,
+					"steward.admin.passwordRaw": []byte(testPasswordSHA),
+					"admin.passwordMtime":       []byte(time.Now().Format(time.RFC3339)),
 				},
 			},
 			changed: false,
@@ -246,6 +248,7 @@ func validateSecret(t *testing.T, ctx context.Context, fakeClient *fake.Clientse
 	argoSecret, err := fakeClient.CoreV1().Secrets("syn").Get(ctx, name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.NoError(t, bcrypt.CompareHashAndPassword(argoSecret.Data["admin.password"], []byte(testPasswordSHA)))
+	assert.True(t, bytes.Equal(argoSecret.Data["steward.admin.passwordRaw"], []byte(testPasswordSHA)))
 	validateMtime(t, string(argoSecret.Data["admin.passwordMtime"]))
 }
 

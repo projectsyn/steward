@@ -68,7 +68,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 	if err == nil {
 		currentPwHash := secret.Data["admin.password"]
 		err = bcrypt.CompareHashAndPassword(currentPwHash, []byte(hashedPassword))
-		if err == nil {
+		if err == nil && bytes.Equal(secret.Data["steward.admin.passwordRaw"], []byte(hashedPassword)) {
 			return nil
 		}
 		argoSecret, err = corev1.ExtractSecret(secret, fieldManager)
@@ -86,8 +86,9 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 
 	argoSecret.WithData(
 		map[string][]byte{
-			"admin.password":      bcryptPassword,
-			"admin.passwordMtime": []byte(mtime),
+			"admin.password":            bcryptPassword,
+			"steward.admin.passwordRaw": []byte(hashedPassword),
+			"admin.passwordMtime":       []byte(mtime),
 		},
 	)
 	_, err = clientset.CoreV1().Secrets(namespace).Apply(ctx, argoSecret, secretApplyOpts)
