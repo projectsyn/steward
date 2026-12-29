@@ -26,9 +26,6 @@ type Agent struct {
 	APIURL            *url.URL
 	Token             string
 	ClusterID         string
-	CloudType         string
-	CloudRegion       string
-	Distribution      string
 	Namespace         string
 	OperatorNamespace string
 	ArgoCDImage       string
@@ -116,12 +113,7 @@ func (a *Agent) registerCluster(ctx context.Context, config *rest.Config, client
 		klog.Errorf("Error fetching dynamic facts: %v", err)
 	}
 
-	setFact("cloud", a.CloudType, &patchCluster)
-	setFact("region", a.CloudRegion, &patchCluster)
-	setFact("distribution", a.Distribution, &patchCluster)
-
-	var buf io.ReadWriter
-	buf = new(bytes.Buffer)
+	buf := new(bytes.Buffer)
 	if err := json.NewEncoder(buf).Encode(patchCluster); err != nil {
 		klog.Error(err)
 		return
@@ -151,14 +143,4 @@ func (a *Agent) registerCluster(ctx context.Context, config *rest.Config, client
 	if err := argocd.Apply(ctx, config, a.Namespace, a.OperatorNamespace, a.ArgoCDImage, a.RedisImage, a.AdditionalRootAppsConfigMap, cluster); err != nil {
 		klog.Error(err)
 	}
-}
-
-func setFact(fact, value string, cluster *api.ClusterProperties) {
-	if len(value) == 0 {
-		return
-	}
-	if cluster.Facts == nil {
-		cluster.Facts = &api.ClusterFacts{}
-	}
-	(*cluster.Facts)[fact] = value
 }
