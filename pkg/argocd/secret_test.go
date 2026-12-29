@@ -2,6 +2,8 @@ package argocd
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net/url"
 	"testing"
 	"time"
@@ -18,6 +20,8 @@ import (
 	"github.com/projectsyn/lieutenant-api/pkg/api"
 )
 
+var testPasswordSHA = fmt.Sprintf("%x", sha256.Sum256([]byte("foo")))
+
 func TestCreateArgoSecretCreate(t *testing.T) {
 	fakeClient := fake.NewClientset()
 
@@ -30,7 +34,7 @@ func TestCreateArgoSecretCreate(t *testing.T) {
 }
 
 func TestCreateArgoSecretUpdate(t *testing.T) {
-	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte("foo"), bcrypt.DefaultCost)
+	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte(testPasswordSHA), bcrypt.DefaultCost)
 	require.NoError(t, err)
 
 	cases := map[string]struct {
@@ -134,7 +138,7 @@ func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 					Namespace: "syn",
 				},
 				Data: map[string][]byte{
-					"admin.password":      []byte("foo"),
+					"admin.password":      []byte(testPasswordSHA),
 					"admin.passwordMtime": []byte(time.Now().Format(time.RFC3339)),
 				},
 			},
@@ -164,7 +168,7 @@ func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 			}
 
 			assert.Equalf(t, tc.changed, found, "Looking for field manager %q, should find: %v, found: %v", fieldManager, tc.changed, found)
-			assert.Equal(t, "foo", string(argoSecret.Data["admin.password"]))
+			assert.Equal(t, testPasswordSHA, string(argoSecret.Data["admin.password"]))
 
 			validateMtime(t, string(argoSecret.Data["admin.passwordMtime"]))
 		})
@@ -239,10 +243,9 @@ func TestCreateSSHSecretNoUpdate(t *testing.T) {
 }
 
 func validateSecret(t *testing.T, ctx context.Context, fakeClient *fake.Clientset, name string) {
-
 	argoSecret, err := fakeClient.CoreV1().Secrets("syn").Get(ctx, name, metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.NoError(t, bcrypt.CompareHashAndPassword(argoSecret.Data["admin.password"], []byte("foo")))
+	assert.NoError(t, bcrypt.CompareHashAndPassword(argoSecret.Data["admin.password"], []byte(testPasswordSHA)))
 	validateMtime(t, string(argoSecret.Data["admin.passwordMtime"]))
 }
 

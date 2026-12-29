@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -25,12 +26,8 @@ import (
 
 // CreateArgoSecret creates a new secret for Argo CD
 func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, namespace, password string) error {
-	// bcrypt supports a maximum of 72 bytes for the password
-	// https://cs.opensource.google/go/x/crypto/+/bc7d1d1eb54b3530da4f5ec31625c95d7df40231
-	if len(password) > 72 {
-		password = password[:72]
-	}
-	pwHashBytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hashedPassword := fmt.Sprintf("%x", sha256.Sum256([]byte(password)))
+	bcryptPassword, err := bcrypt.GenerateFromPassword([]byte(hashedPassword), bcrypt.DefaultCost)
 	mtime := time.Now().Format(time.RFC3339)
 	if err != nil {
 		return err
@@ -39,7 +36,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 	if err == nil {
 		// If the operator-managed cluster secret exists, the password is updated there instead
 		currentPw := clusterSecret.Data["admin.password"]
-		if bytes.Compare(currentPw, []byte(password)) == 0 {
+		if bytes.Equal(currentPw, []byte(hashedPassword)) {
 			return nil
 		}
 		clusterSecretApply, err := corev1.ExtractSecret(clusterSecret, fieldManager)
@@ -48,7 +45,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 		}
 		clusterSecretApply.WithData(
 			map[string][]byte{
-				"admin.password":      []byte(password),
+				"admin.password":      []byte(hashedPassword),
 				"admin.passwordMtime": []byte(mtime),
 			},
 		)
@@ -70,7 +67,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 	secretApplyOpts := applyOpts
 	if err == nil {
 		currentPwHash := secret.Data["admin.password"]
-		err = bcrypt.CompareHashAndPassword(currentPwHash, []byte(password))
+		err = bcrypt.CompareHashAndPassword(currentPwHash, []byte(hashedPassword))
 		if err == nil {
 			return nil
 		}
@@ -89,7 +86,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 
 	argoSecret.WithData(
 		map[string][]byte{
-			"admin.password":      pwHashBytes,
+			"admin.password":      bcryptPassword,
 			"admin.passwordMtime": []byte(mtime),
 		},
 	)
