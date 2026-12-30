@@ -270,7 +270,7 @@ func resetArgoCDSecretWithOperator(ctx context.Context, clientset kubernetes.Int
 			argoModifiedTime = pmt
 		}
 	}
-	if operatorModifiedTime.Before(argoModifiedTime) {
+	if !operatorModifiedTime.After(argoModifiedTime) {
 		return nil
 	}
 
