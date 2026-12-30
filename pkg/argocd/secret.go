@@ -8,20 +8,22 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
-	k8serr "k8s.io/apimachinery/pkg/api/errors"
-
-	"github.com/projectsyn/lieutenant-api/pkg/api"
 	"golang.org/x/crypto/bcrypt"
 	"golang.org/x/crypto/ssh"
+	corev1 "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	corev1 "k8s.io/client-go/applyconfigurations/core/v1"
+	"github.com/projectsyn/lieutenant-api/pkg/api"
 )
 
 // CreateArgoSecret creates a new secret for Argo CD
@@ -32,28 +34,21 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 	if err != nil {
 		return err
 	}
-	clusterSecret, err := clientset.CoreV1().Secrets(namespace).Get(ctx, argoClusterSecretName, metav1.GetOptions{})
-	if err == nil {
-		// If the operator-managed cluster secret exists, the password is updated there instead
-		currentPw := clusterSecret.Data["admin.password"]
-		if bytes.Equal(currentPw, []byte(hashedPassword)) {
-			return nil
-		}
-		clusterSecretApply, err := corev1.ExtractSecret(clusterSecret, fieldManager)
+	hasOperatorSecret := true
+	operatorSecret, err := clientset.CoreV1().Secrets(namespace).Get(ctx, argoClusterSecretName, metav1.GetOptions{})
+	if err != nil && k8serr.IsNotFound(err) {
+		hasOperatorSecret = false
+	} else if err != nil {
+		return err
+	}
+	if hasOperatorSecret {
+		operatorSecret, err := ensureArgoCDOperatorSecret(ctx, clientset, hashedPassword, operatorSecret)
 		if err != nil {
 			return err
 		}
-		clusterSecretApply.WithData(
-			map[string][]byte{
-				"admin.password":      []byte(hashedPassword),
-				"admin.passwordMtime": []byte(mtime),
-			},
-		)
-		_, err = clientset.CoreV1().Secrets(namespace).Apply(ctx, clusterSecretApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
-		if err != nil {
+		if err := resetArgoCDSecretWithOperator(ctx, clientset, operatorSecret); err != nil {
 			return err
 		}
-		klog.Info("Argo CD Cluster secret updated with new password")
 		return nil
 	}
 
@@ -62,7 +57,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 		return err
 	}
 
-	argoSecret := corev1.Secret(argoSecretName, namespace)
+	argoSecret := corev1ac.Secret(argoSecretName, namespace)
 	infoMsg := "Created new Argo CD secret"
 	secretApplyOpts := applyOpts
 	if err == nil {
@@ -71,7 +66,7 @@ func CreateArgoSecret(ctx context.Context, clientset kubernetes.Interface, names
 		if err == nil && bytes.Equal(secret.Data["steward.admin.passwordRaw"], []byte(hashedPassword)) {
 			return nil
 		}
-		argoSecret, err = corev1.ExtractSecret(secret, fieldManager)
+		argoSecret, err = corev1ac.ExtractSecret(secret, fieldManager)
 		if err != nil {
 			return err
 		}
@@ -111,7 +106,7 @@ func createRepoSecret(ctx context.Context, cluster *api.Cluster, clientset kuber
 		return err
 	}
 
-	repoSecret := corev1.Secret(argoRepoSecretName, namespace)
+	repoSecret := corev1ac.Secret(argoRepoSecretName, namespace)
 	repoSecret.WithLabels(
 		map[string]string{
 			"argocd.argoproj.io/secret-type": "repository",
@@ -135,7 +130,7 @@ func createRepoSecret(ctx context.Context, cluster *api.Cluster, clientset kuber
 	if err != nil {
 		return err
 	}
-	sshSecret, err := corev1.ExtractSecret(sshSecretObj, fieldManager)
+	sshSecret, err := corev1ac.ExtractSecret(sshSecretObj, fieldManager)
 	if err != nil {
 		return err
 	}
@@ -170,7 +165,7 @@ func CreateSSHSecret(ctx context.Context, clientset kubernetes.Interface, namesp
 		return "", err
 	}
 	klog.Infof("Public key: %v", publicKey)
-	sshSecret := corev1.Secret(argoSSHSecretName, namespace)
+	sshSecret := corev1ac.Secret(argoSSHSecretName, namespace)
 	sshSecret.WithLabels(
 		map[string]string{
 			"argocd.argoproj.io/secret-type": "repo-creds",
@@ -219,4 +214,84 @@ func extractPublicKey(privateKey *rsa.PrivateKey) (string, error) {
 	pubKeyBytes := ssh.MarshalAuthorizedKey(publicRsaKey)
 
 	return string(pubKeyBytes), nil
+}
+
+func ensureArgoCDOperatorSecret(ctx context.Context, clientset kubernetes.Interface, password string, operatorSecret *corev1.Secret) (*corev1.Secret, error) {
+	currentPw := operatorSecret.Data["admin.password"]
+	if bytes.Equal(currentPw, []byte(password)) {
+		return operatorSecret, nil
+	}
+	operatorSecretApply, err := corev1ac.ExtractSecret(operatorSecret, fieldManager)
+	if err != nil {
+		return nil, err
+	}
+	operatorSecretApply.WithData(
+		map[string][]byte{
+			"admin.password":      []byte(password),
+			"admin.passwordMtime": []byte(time.Now().Format(time.RFC3339)),
+		},
+	)
+	operatorSecret, err = clientset.CoreV1().Secrets(operatorSecret.Namespace).Apply(ctx, operatorSecretApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true})
+	if err != nil {
+		return nil, err
+	}
+	klog.Info("Argo CD Cluster secret updated with new password")
+
+	return operatorSecret, nil
+}
+
+func resetArgoCDSecretWithOperator(ctx context.Context, clientset kubernetes.Interface, operatorSecret *corev1.Secret) error {
+	var operatorModifiedTime time.Time
+	if mt := operatorSecret.Data["admin.passwordMtime"]; len(mt) > 0 {
+		pmt, err := time.Parse(time.RFC3339, string(mt))
+		if err != nil {
+			klog.Errorf("Failed to parse secret %q admin.passwordMtime: %v", operatorSecret.Name, err)
+		} else {
+			operatorModifiedTime = pmt
+		}
+	}
+	if operatorModifiedTime.IsZero() {
+		return nil
+	}
+
+	argoSecret, err := clientset.CoreV1().Secrets(operatorSecret.Namespace).Get(ctx, argoSecretName, metav1.GetOptions{})
+	if err != nil {
+		if k8serr.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	var argoModifiedTime time.Time
+	if mt := argoSecret.Data["admin.passwordMtime"]; len(mt) > 0 {
+		pmt, err := time.Parse(time.RFC3339, string(mt))
+		if err != nil {
+			klog.Errorf("Failed to parse secret %q admin.passwordMtime: %v", argoSecret.Name, err)
+		} else {
+			argoModifiedTime = pmt
+		}
+	}
+	if !operatorModifiedTime.After(argoModifiedTime) {
+		return nil
+	}
+
+	klog.Infof("Operator secret modification time is after argocd secret modified time, reset needed. Operator: %s, Argo: %s", operatorModifiedTime, argoModifiedTime)
+	if err := clientset.CoreV1().Secrets(operatorSecret.Namespace).Delete(ctx, argoSecretName, metav1.DeleteOptions{}); err != nil {
+		return err
+	}
+	klog.Info("Secret reset, restarting pods")
+	pods, err := clientset.CoreV1().Pods(operatorSecret.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	var podErrors []error
+	for _, pod := range pods.Items {
+		if strings.HasPrefix(pod.Name, "steward") {
+			continue
+		}
+		if err := clientset.CoreV1().Pods(operatorSecret.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+			podErrors = append(podErrors, err)
+		}
+	}
+
+	return errors.Join(podErrors...)
 }

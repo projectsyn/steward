@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/projectsyn/lieutenant-api/pkg/api"
@@ -108,8 +109,9 @@ func TestCreateArgoSecretUpdate(t *testing.T) {
 
 func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 	cases := map[string]struct {
-		secret  *corev1.Secret
-		changed bool
+		secret    *corev1.Secret
+		changed   bool
+		wantReset bool
 	}{
 		"empty": {
 			secret: &corev1.Secret{
@@ -119,7 +121,8 @@ func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 				},
 				Data: map[string][]byte{},
 			},
-			changed: true,
+			changed:   true,
+			wantReset: true,
 		},
 		"empty password": {
 			secret: &corev1.Secret{
@@ -131,7 +134,8 @@ func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 					"admin.password": []byte(""),
 				},
 			},
-			changed: true,
+			changed:   true,
+			wantReset: true,
 		},
 		"same password": {
 			secret: &corev1.Secret{
@@ -141,21 +145,66 @@ func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 				},
 				Data: map[string][]byte{
 					"admin.password":      []byte(testPasswordSHA),
-					"admin.passwordMtime": []byte(time.Now().Format(time.RFC3339)),
+					"admin.passwordMtime": []byte(time.Now().Add(-2 * 24 * time.Hour).Format(time.RFC3339)),
 				},
 			},
-			changed: false,
+			changed:   false,
+			wantReset: false,
+		},
+		"same password, needs reset": {
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      argoClusterSecretName,
+					Namespace: "syn",
+				},
+				Data: map[string][]byte{
+					"admin.password":      []byte(testPasswordSHA),
+					"admin.passwordMtime": []byte(time.Now().Add(-time.Hour).Format(time.RFC3339)),
+				},
+			},
+			changed:   false,
+			wantReset: true,
+		},
+		"changed password": {
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      argoClusterSecretName,
+					Namespace: "syn",
+				},
+				Data: map[string][]byte{
+					"admin.password":      []byte("other"),
+					"admin.passwordMtime": []byte(time.Now().Add(-time.Hour).Format(time.RFC3339)),
+				},
+			},
+			changed:   true,
+			wantReset: true,
 		},
 	}
 
 	for k, tc := range cases {
 		t.Run(k, func(t *testing.T) {
-			fakeClient := fake.NewClientset(tc.secret)
+			fakeClient := fake.NewClientset(tc.secret,
+				&corev1.Pod{
+					Name:      "argocd-jksdhfs",
+					Namespace: "syn",
+				},
+				&corev1.Pod{
+					Name:      "steward-asdklasld",
+					Namespace: "syn",
+				},
+				&corev1.Secret{
+					Name:      argoSecretName,
+					Namespace: "syn",
+					Data: map[string][]byte{
+						"admin.password":      []byte("blub"),
+						"admin.passwordMtime": []byte(time.Now().Add(-24 * time.Hour).Format(time.RFC3339)),
+					},
+				},
+			)
 
 			ctx := t.Context()
 
-			err := CreateArgoSecret(ctx, fakeClient, "syn", "foo")
-			require.NoError(t, err)
+			require.NoError(t, CreateArgoSecret(ctx, fakeClient, "syn", "foo"))
 
 			argoSecret, err := fakeClient.CoreV1().Secrets("syn").
 				Get(ctx, argoClusterSecretName, metav1.GetOptions{})
@@ -172,7 +221,23 @@ func TestCreateArgoClusterSecretUpdate(t *testing.T) {
 			assert.Equalf(t, tc.changed, found, "Looking for field manager %q, should find: %v, found: %v", fieldManager, tc.changed, found)
 			assert.Equal(t, testPasswordSHA, string(argoSecret.Data["admin.password"]))
 
-			validateMtime(t, string(argoSecret.Data["admin.passwordMtime"]))
+			if tc.changed {
+				validateMtime(t, string(argoSecret.Data["admin.passwordMtime"]))
+			}
+
+			if tc.wantReset {
+				_, err := fakeClient.CoreV1().Secrets("syn").Get(ctx, argoSecretName, metav1.GetOptions{})
+				assert.True(t, errors.IsNotFound(err), "expected not found error, got: %v", err)
+				pods, err := fakeClient.CoreV1().Pods("syn").List(ctx, metav1.ListOptions{})
+				assert.NoError(t, err)
+				assert.Len(t, pods.Items, 1)
+			} else {
+				_, err := fakeClient.CoreV1().Secrets("syn").Get(ctx, argoSecretName, metav1.GetOptions{})
+				assert.NoError(t, err)
+				pods, err := fakeClient.CoreV1().Pods("syn").List(ctx, metav1.ListOptions{})
+				assert.NoError(t, err)
+				assert.Len(t, pods.Items, 2)
+			}
 		})
 	}
 }
